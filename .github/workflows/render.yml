@@ -1,0 +1,62 @@
+name: render
+run-name: render ${{ inputs.project }} ${{ inputs.tag }}
+on:
+  workflow_dispatch:
+    inputs:
+      project: { description: Project slug, required: true }
+      chunks: { description: Machines to split across, default: "8" }
+      tag: { description: Name of the draft release that collects the pieces, required: true }
+
+permissions:
+  contents: write # files travel through a draft release, not artifact storage
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TAG: ${{ inputs.tag }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.split.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: gh release create "$TAG" --draft --title "$TAG" --notes "Render output" --target "$GITHUB_SHA"
+      - id: split
+        env:
+          PROJECT: ${{ inputs.project }}
+          CHUNKS: ${{ inputs.chunks }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re
+          slug = os.environ["PROJECT"]
+          assert re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug), "bad project name"
+          frames = json.load(open(f"src/videos/{slug}/timeline.json"))["frames"]
+          n = max(1, min(int(os.environ["CHUNKS"]), 20, frames))
+          cuts = [round(i * frames / n) for i in range(n + 1)]
+          print("matrix=" + json.dumps([{"i": f"{i:02d}", "range": f"{cuts[i]}-{cuts[i + 1] - 1}"} for i in range(n)]))
+          PY
+
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with: { node-version: 22, cache: npm }
+      - run: npm install --no-audit --no-fund
+      - run: npx remotion browser ensure
+      - name: Render frames ${{ matrix.chunk.range }}
+        env:
+          PROJECT: ${{ inputs.project }}
+        run: >
+          npx remotion render src/index.ts "$PROJECT" chunk-${{ matrix.chunk.i }}.mp4 --frames=${{ matrix.chunk.range }}
+          --muted --codec=h264 --crf=18 --gl=swangle --concurrency=100% --timeout=240000
+      - run: gh release upload "$TAG" chunk-${{ matrix.chunk.i }}.mp4
+
